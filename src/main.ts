@@ -5,8 +5,7 @@ import type { Page } from "playwright";
 import { model } from "./_internal/setup";
 import { createSession } from "./session";
 
-
-type PatientData = {
+export type PatientData = {
 	firstName: string;
 	lastName: string;
 	dateOfBirth: string;
