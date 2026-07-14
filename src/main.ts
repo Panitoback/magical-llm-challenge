@@ -1,6 +1,6 @@
-
-
 import { generateText, isStepCount, jsonSchema, tool } from "ai";
+import * as fs from "fs";
+import * as path from "path";
 import type { Page } from "playwright";
 import { model } from "./_internal/setup";
 import { createSession } from "./session";
@@ -37,6 +37,28 @@ type FillEmergencyContactArgs = Pick<
 	"emergencyContact" | "emergencyPhone"
 >;
 
+// Wraps a tool's Playwright logic: if it throws, saves a screenshot of the page
+// at the moment of failure before rethrowing, so the error is still visible to
+// the LLM (and to us, via the console log + saved file) instead of being silently lost.
+async function withFailureScreenshot<T>(page: Page, toolName: string, fn: () => Promise<T>): Promise<T> {
+	try {
+		return await fn();
+	} catch (error) {
+		const screenshotsDir = path.join(__dirname, "..", "screenshots");
+		if (!fs.existsSync(screenshotsDir)) {
+			fs.mkdirSync(screenshotsDir, { recursive: true });
+		}
+		const screenshotPath = path.join(screenshotsDir, `failure-${toolName}-${Date.now()}.png`);
+		try {
+			await page.screenshot({ path: screenshotPath, fullPage: true });
+			console.error(`Tool "${toolName}" failed. Screenshot saved to: ${screenshotPath}`);
+		} catch (screenshotError) {
+			console.error(`Tool "${toolName}" failed, and screenshot capture also failed:`, screenshotError);
+		}
+		throw error; 
+	}
+}
+
 function buildTools(page: Page) {
 	const openSection = tool({
 		description:
@@ -52,10 +74,11 @@ function buildTools(page: Page) {
 			},
 			required: ["section"],
 		}),
-		execute: async ({ section }) => {
-			await page.click(`button:has-text("${section}")`);
-			return { status: "opened", section };
-		},
+		execute: async ({ section }) =>
+			withFailureScreenshot(page, "openSection", async () => {
+				await page.click(`button:has-text("${section}")`);
+				return { status: "opened", section };
+			}),
 	});
 
 	const fillPersonalInfo = tool({
@@ -71,13 +94,14 @@ function buildTools(page: Page) {
 			},
 			required: ["firstName", "lastName", "dateOfBirth", "medicalId"],
 		}),
-		execute: async ({ firstName, lastName, dateOfBirth, medicalId }) => {
-			await page.fill("#firstName", firstName);
-			await page.fill("#lastName", lastName);
-			await page.fill("#dateOfBirth", dateOfBirth);
-			await page.fill("#medicalId", medicalId);
-			return { status: "filled", firstName, lastName, dateOfBirth, medicalId };
-		},
+		execute: async ({ firstName, lastName, dateOfBirth, medicalId }) =>
+			withFailureScreenshot(page, "fillPersonalInfo", async () => {
+				await page.fill("#firstNameWrong", firstName);
+				await page.fill("#lastName", lastName);
+				await page.fill("#dateOfBirth", dateOfBirth);
+				await page.fill("#medicalId", medicalId);
+				return { status: "filled", firstName, lastName, dateOfBirth, medicalId };
+			}),
 	});
 
 	const fillMedicalInfo = tool({
@@ -101,14 +125,15 @@ function buildTools(page: Page) {
 			},
 			required: ["gender", "bloodType", "allergies", "medications"],
 		}),
-		execute: async ({ gender, bloodType, allergies, medications }) => {
-			await page.locator("#gender").scrollIntoViewIfNeeded();
-			await page.selectOption("#gender", gender);
-			await page.selectOption("#bloodType", bloodType);
-			await page.fill("#allergies", allergies);
-			await page.fill("#medications", medications);
-			return { status: "filled", gender, bloodType, allergies, medications };
-		},
+		execute: async ({ gender, bloodType, allergies, medications }) =>
+			withFailureScreenshot(page, "fillMedicalInfo", async () => {
+				await page.locator("#gender").scrollIntoViewIfNeeded();
+				await page.selectOption("#gender", gender);
+				await page.selectOption("#bloodType", bloodType);
+				await page.fill("#allergies", allergies);
+				await page.fill("#medications", medications);
+				return { status: "filled", gender, bloodType, allergies, medications };
+			}),
 	});
 
 	const fillEmergencyContact = tool({
@@ -122,41 +147,45 @@ function buildTools(page: Page) {
 			},
 			required: ["emergencyContact", "emergencyPhone"],
 		}),
-		execute: async ({ emergencyContact, emergencyPhone }) => {
-			await page.locator("#emergencyContact").scrollIntoViewIfNeeded();
-			await page.fill("#emergencyContact", emergencyContact);
-			await page.fill("#emergencyPhone", emergencyPhone);
-			return { status: "filled", emergencyContact, emergencyPhone };
-		},
+		execute: async ({ emergencyContact, emergencyPhone }) =>
+			withFailureScreenshot(page, "fillEmergencyContact", async () => {
+				await page.locator("#emergencyContact").scrollIntoViewIfNeeded();
+				await page.fill("#emergencyContact", emergencyContact);
+				await page.fill("#emergencyPhone", emergencyPhone);
+				return { status: "filled", emergencyContact, emergencyPhone };
+			}),
 	});
 
 	const submitForm = tool({
 		description: "Clicks the Submit button. Call this only after all three sections are filled.",
 		inputSchema: jsonSchema<{}>({ type: "object", properties: {} }),
-		execute: async () => {
-			await page.click('button[type="submit"]');
-			return { status: "submitted" };
-		},
+		execute: async () =>
+			withFailureScreenshot(page, "submitForm", async () => {
+				await page.click('button[type="submit"]');
+				return { status: "submitted" };
+			}),
 	});
 
 	return { openSection, fillPersonalInfo, fillMedicalInfo, fillEmergencyContact, submitForm };
 }
 
 export async function main(patient: PatientData) {
-	const { page, browser } = await createSession("https://magical-medical-form.netlify.app/"); //browser added
+	const { page, browser } = await createSession("https://magical-medical-form.netlify.app/");
 	const tools = buildTools(page);
 
 	console.log("Running agent...");
 
-	const response = await generateText({
-		model,
-		tools,
-		stopWhen: isStepCount(10),
-		prompt: `You are filling out a medical intake form, one accordion section at a time. Follow this exact procedure:
+	try {
+		const response = await generateText({
+			model,
+			tools,
+			stopWhen: isStepCount(10),
+			prompt: `You are filling out a medical intake form, one accordion section at a time. Follow this exact procedure:
 1. Fill the Personal Information section (it's already open) using fillPersonalInfo.
 2. Call openSection with "Medical Information", then call fillMedicalInfo.
 3. Call openSection with "Emergency Contact", then call fillEmergencyContact.
 4. Call submitForm.
+If any tool call returns an error, stop immediately and do not call submitForm.
 
 Use this patient data:
 First Name: ${patient.firstName}
@@ -169,12 +198,21 @@ Allergies: ${patient.allergies}
 Medications: ${patient.medications}
 Emergency Contact Name: ${patient.emergencyContact}
 Emergency Contact Phone: ${patient.emergencyPhone}`,
-	});
+		});
 
-	console.log(response.text || "Form fully submitted via tool calls.");
+		console.log(response.text || "Form fully submitted via tool calls.");
+	} catch (error) {
+		// just to catch errors
+		const screenshotsDir = path.join(__dirname, "..", "screenshots");
+		if (!fs.existsSync(screenshotsDir)) {
+			fs.mkdirSync(screenshotsDir, { recursive: true });
+		}
+		const screenshotPath = path.join(screenshotsDir, `failure-main-${Date.now()}.png`);
+		await page.screenshot({ path: screenshotPath, fullPage: true });
+		console.error(`Agent failed. Screenshot saved to: ${screenshotPath}`);
 
-// Must run after generateText() fully completes — closing the browser earlier
-// causes every subsequent Playwright call to fail with
-// "Target page, context or browser has been closed".
-  await browser.close(); //browser close between calls
+		throw error;
+	} finally {
+		await browser.close();
+	}
 }
