@@ -1,6 +1,4 @@
-// Upgraded ai and @ai-sdk/google to their latest versions to support Gemini 3.5
-// mandatory signature in multi-step tool calls. This also changed the
-// tool-calling API: `parameters` to `inputschema` and `maxSteps` to `stopWhen`.
+
 
 import { generateText, isStepCount, jsonSchema, tool } from "ai";
 import type { Page } from "playwright";
@@ -146,7 +144,7 @@ function buildTools(page: Page) {
 }
 
 export async function main(patient: PatientData) {
-	const page = await createSession("https://magical-medical-form.netlify.app/");
+	const { page, browser } = await createSession("https://magical-medical-form.netlify.app/"); //browser added
 	const tools = buildTools(page);
 
 	console.log("Running agent...");
@@ -175,4 +173,9 @@ Emergency Contact Phone: ${patient.emergencyPhone}`,
 	});
 
 	console.log(response.text || "Form fully submitted via tool calls.");
+
+// Must run after generateText() fully completes — closing the browser earlier
+// causes every subsequent Playwright call to fail with
+// "Target page, context or browser has been closed".
+  await browser.close(); //browser close between calls
 }
