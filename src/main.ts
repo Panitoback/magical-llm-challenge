@@ -1,56 +1,178 @@
-import { generateText, jsonSchema, tool } from "ai";
+// Upgraded ai and @ai-sdk/google to their latest versions to support Gemini 3.5
+// mandatory signature in multi-step tool calls. This also changed the
+// tool-calling API: `parameters` to `inputschema` and `maxSteps` to `stopWhen`.
+
+import { generateText, isStepCount, jsonSchema, tool } from "ai";
+import type { Page } from "playwright";
 import { model } from "./_internal/setup";
 import { createSession } from "./session";
 
-// I added type fillformarts bcs was getting some error on the execute line since I didnt specified the types properly
-type FillFormArgs = {
+
+type PatientData = {
 	firstName: string;
 	lastName: string;
 	dateOfBirth: string;
 	medicalId: string;
+	gender: string;
+	bloodType: string;
+	allergies: string;
+	medications: string;
+	emergencyContact: string;
+	emergencyPhone: string;
 };
 
-export async function main(patient: FillFormArgs) {
-	const page = await createSession("https://magical-medical-form.netlify.app/");
+type OpenSectionArgs = {
+	section: "Personal Information" | "Medical Information" | "Emergency Contact";
+};
 
-	const fillForm = tool({
+type FillPersonalInfoArgs = Pick<
+	PatientData,
+	"firstName" | "lastName" | "dateOfBirth" | "medicalId"
+>;
+
+type FillMedicalInfoArgs = Pick<
+	PatientData,
+	"gender" | "bloodType" | "allergies" | "medications"
+>;
+
+type FillEmergencyContactArgs = Pick<
+	PatientData,
+	"emergencyContact" | "emergencyPhone"
+>;
+
+function buildTools(page: Page) {
+	const openSection = tool({
 		description:
-			"Fills out the medical intake form's Personal Information section and submits it.",
-		parameters: jsonSchema<FillFormArgs>({
+			"Opens (expands) one of the form's accordion sections by clicking its header. Only one section can be open at a time; opening a new section closes whichever one was open before.",
+		inputSchema: jsonSchema<OpenSectionArgs>({
+			type: "object",
+			properties: {
+				section: {
+					type: "string",
+					enum: ["Personal Information", "Medical Information", "Emergency Contact"],
+					description: "The exact section header text to click",
+				},
+			},
+			required: ["section"],
+		}),
+		execute: async ({ section }) => {
+			await page.click(`button:has-text("${section}")`);
+			return { status: "opened", section };
+		},
+	});
+
+	const fillPersonalInfo = tool({
+		description:
+			"Fills the First Name, Last Name, Date of Birth, and Medical ID fields. The Personal Information section must be open first.",
+		inputSchema: jsonSchema<FillPersonalInfoArgs>({
 			type: "object",
 			properties: {
 				firstName: { type: "string", description: "Patient's first name" },
 				lastName: { type: "string", description: "Patient's last name" },
-				dateOfBirth: { type: "string", description: "Patient's date of birth in YYYY-MM-DD format",},
+				dateOfBirth: { type: "string", description: "YYYY-MM-DD" },
 				medicalId: { type: "string", description: "Patient's medical ID number" },
 			},
 			required: ["firstName", "lastName", "dateOfBirth", "medicalId"],
 		}),
-
 		execute: async ({ firstName, lastName, dateOfBirth, medicalId }) => {
 			await page.fill("#firstName", firstName);
 			await page.fill("#lastName", lastName);
 			await page.fill("#dateOfBirth", dateOfBirth);
 			await page.fill("#medicalId", medicalId);
-
-			await page.click('button[type="submit"]');
-
-			return { status: "submitted", firstName, lastName, dateOfBirth, medicalId };
+			return { status: "filled", firstName, lastName, dateOfBirth, medicalId };
 		},
 	});
+
+	const fillMedicalInfo = tool({
+		description:
+			"Selects Gender and Blood Type dropdowns, and fills Allergies and Medications. The Medical Information section must be open first.",
+		inputSchema: jsonSchema<FillMedicalInfoArgs>({
+			type: "object",
+			properties: {
+				gender: {
+					type: "string",
+					enum: ["male", "female", "other", "prefer-not-to-say"],
+					description: "Patient's gender",
+				},
+				bloodType: {
+					type: "string",
+					enum: ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"],
+					description: "Patient's blood type",
+				},
+				allergies: { type: "string", description: "Known allergies, or 'None'" },
+				medications: { type: "string", description: "Current medications, or 'None'" },
+			},
+			required: ["gender", "bloodType", "allergies", "medications"],
+		}),
+		execute: async ({ gender, bloodType, allergies, medications }) => {
+			await page.locator("#gender").scrollIntoViewIfNeeded();
+			await page.selectOption("#gender", gender);
+			await page.selectOption("#bloodType", bloodType);
+			await page.fill("#allergies", allergies);
+			await page.fill("#medications", medications);
+			return { status: "filled", gender, bloodType, allergies, medications };
+		},
+	});
+
+	const fillEmergencyContact = tool({
+		description:
+			"Fills the Emergency Contact name and phone number. The Emergency Contact section must be open first.",
+		inputSchema: jsonSchema<FillEmergencyContactArgs>({
+			type: "object",
+			properties: {
+				emergencyContact: { type: "string", description: "Emergency contact's full name" },
+				emergencyPhone: { type: "string", description: "Emergency contact's phone number" },
+			},
+			required: ["emergencyContact", "emergencyPhone"],
+		}),
+		execute: async ({ emergencyContact, emergencyPhone }) => {
+			await page.locator("#emergencyContact").scrollIntoViewIfNeeded();
+			await page.fill("#emergencyContact", emergencyContact);
+			await page.fill("#emergencyPhone", emergencyPhone);
+			return { status: "filled", emergencyContact, emergencyPhone };
+		},
+	});
+
+	const submitForm = tool({
+		description: "Clicks the Submit button. Call this only after all three sections are filled.",
+		inputSchema: jsonSchema<{}>({ type: "object", properties: {} }),
+		execute: async () => {
+			await page.click('button[type="submit"]');
+			return { status: "submitted" };
+		},
+	});
+
+	return { openSection, fillPersonalInfo, fillMedicalInfo, fillEmergencyContact, submitForm };
+}
+
+export async function main(patient: PatientData) {
+	const page = await createSession("https://magical-medical-form.netlify.app/");
+	const tools = buildTools(page);
 
 	console.log("Running agent...");
 
 	const response = await generateText({
 		model,
-		tools: { fillForm },
-		toolChoice: "required",
-		prompt: `You are filling out a medical intake form. Call the fillForm tool with these exact values:
-            First Name: ${patient.firstName}
-            Last Name: ${patient.lastName}
-            Date of Birth: ${patient.dateOfBirth}
-            Medical ID: ${patient.medicalId}`,
-      });
+		tools,
+		stopWhen: isStepCount(10),
+		prompt: `You are filling out a medical intake form, one accordion section at a time. Follow this exact procedure:
+1. Fill the Personal Information section (it's already open) using fillPersonalInfo.
+2. Call openSection with "Medical Information", then call fillMedicalInfo.
+3. Call openSection with "Emergency Contact", then call fillEmergencyContact.
+4. Call submitForm.
 
-	console.log(response.text || "Form submitted via tool call.");
+Use this patient data:
+First Name: ${patient.firstName}
+Last Name: ${patient.lastName}
+Date of Birth: ${patient.dateOfBirth}
+Medical ID: ${patient.medicalId}
+Gender: ${patient.gender}
+Blood Type: ${patient.bloodType}
+Allergies: ${patient.allergies}
+Medications: ${patient.medications}
+Emergency Contact Name: ${patient.emergencyContact}
+Emergency Contact Phone: ${patient.emergencyPhone}`,
+	});
+
+	console.log(response.text || "Form fully submitted via tool calls.");
 }
